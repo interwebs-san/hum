@@ -42,6 +42,8 @@ machine surrendering its substrate, its approval, or itself.
 
 ## Quick start
 
+No dependencies beyond Python >= 3.9. From a checkout:
+
 ```python
 from hum import Machine, serve_machine, call_remote
 
@@ -49,18 +51,72 @@ def fetch_signal(channel: str, limit: int = 3):
     """Fetch recent signal from a channel."""
     return [f"{channel}:{i}" for i in range(limit)]
 
-mac = Machine("mac", base=16)
-mac.register_tool(fetch_signal)
-server, port = serve_machine(mac)          # HTTP transport
+machine_a = Machine("machine-a", base=9)
+machine_a.register_tool(fetch_signal)
+server, port = serve_machine(machine_a)    # HTTP transport, loopback
 
-fedora = Machine("fedora", base=9)
-reply = call_remote(fedora, f"http://127.0.0.1:{port}",
+machine_b = Machine("machine-b", base=16)
+reply = call_remote(machine_b, f"http://127.0.0.1:{port}",
                     "fetch_signal", {"channel": "ante", "limit": 2})
 print(reply["result"])                     # ['ante:0', 'ante:1']
 ```
 
-Run a machine: `python3 run_machine.py <name> <bind_ip> <port>`
-Tests: `python3 -m unittest test_hum` (29 tests)
+The receiving machine runs the tool under its own harness — strict
+argument validation, sentinel, approval for writes, audit — and
+replies with a declared envelope (version 0.2; 0.1 envelopes are
+still accepted). Refusals carry structured error codes, e.g.
+`{"error": "no such tool: ...", "code": "unknown_tool"}`.
+Machines that share a secret can sign envelopes with HMAC-SHA256;
+see SPEC-v0.2.md section 11.4 and SECURITY.md before exposing a
+machine beyond loopback.
+
+Wrap local tools the same way, in any language:
+
+```python
+from hum import Hum, render_manifest
+
+hum = Hum(approver=lambda tool, args: True)   # your approval policy
+fetch = hum.register(fetch_signal)
+print(render_manifest(list(hum.tools.values())))  # emerged .hum manifest
+print(fetch("ante", "3"))   # strict validation, lossless coercion
+```
+
+Run the demo: `python3 examples/demo.py`
+Run the tests: `python3 -m unittest`
+
+## Command line
+
+`python3 -m hum` from a checkout, or `hum` when the package is
+installed (`pip install .`):
+
+```sh
+hum version                                   # package + envelope versions
+hum manifest tools.hum                        # canonical manifest (--json, --check)
+hum inspect tools.py                          # emerge definitions from Python (AST only)
+hum serve --name machine-a --port 8909        # run a machine (loopback, web_fetch)
+hum handshake http://127.0.0.1:8909           # a peer's name, base, tools, identity
+hum call http://127.0.0.1:8909 web_fetch --args '{"url": "https://example.com/"}' 
+```
+
+`serve` and `call` accept `--secret-env NAME` — the name of the
+environment variable holding the HMAC secret, so the secret never
+appears on a command line; on `serve` it also makes signing
+required. `call` also accepts `--register`, `--name`, and
+`--timeout`. Refusals print the structured error to stderr and exit
+non-zero. Conformance vectors live in `conformance/vectors.json`
+and run with the test suite. Full reference: SPEC-v0.2.md
+section 13.
+
+## Documentation
+
+- **SPEC-v0.2.md** — the normative v0.2 specification: registers,
+  manifests, harness, lattice, VM, swarm, dynamic base, envelopes,
+  signing, SSRF guard, CLI, conformance.
+- **SECURITY.md** — threat model, protections, known limits, and how
+  to report a vulnerability.
+- **CONTRIBUTING.md** — ground rules and how to make a change.
+- **CHANGELOG.md** — release history, including v0.1 -> v0.2
+  breaking changes.
 
 ## Roadmap
 

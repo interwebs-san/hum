@@ -1,0 +1,36 @@
+{
+  "hum_conformance": "0.2",
+  "manifest": [
+    {"id": "registers", "input": ".san relay(signal, to: comrads) { hold frequency }\n.kun build(ante) -> evolve\n.chan nurture(seed) -> grow\n.hum emerge(field) -> hum { recursive }\n",
+     "names": ["relay", "build", "nurture", "emerge"],
+     "registers": [".san", ".kun", ".chan", ".hum"], "round_trip": true},
+    {"id": "typed", "input": ".kun fetch_signal(channel: string, limit: integer) -> array\n",
+     "names": ["fetch_signal"], "registers": [".kun"], "round_trip": true,
+     "params": [{"name": "channel", "type": "string"}, {"name": "limit", "type": "integer"}]},
+    {"id": "invalid", "input": "not a manifest line\n", "error_code": "hum_error"}
+  ],
+  "envelope": [
+    {"id": "v02-valid", "envelope": {"hum": "0.2", "from": "machine-a", "tool": "fetch_signal", "args": {"channel": "ante"}, "register": ".kun", "base": 9, "cell": 27, "identity": 0}, "valid": true},
+    {"id": "v01-legacy", "envelope": {"hum": "0.1", "from": "machine-a", "tool": "fetch_signal", "args": {}, "register": ".kun", "base": 9}, "valid": true},
+    {"id": "bad-version", "envelope": {"hum": "9.9", "from": "a", "tool": "t", "args": {}}, "valid": false, "error_code": "bad_version"},
+    {"id": "bad-args", "envelope": {"hum": "0.2", "from": "a", "tool": "t", "args": [1, 2]}, "valid": false, "error_code": "bad_args"},
+    {"id": "bad-register", "envelope": {"hum": "0.2", "from": "a", "tool": "t", "args": {}, "register": ".nope"}, "valid": false, "error_code": "bad_register"},
+    {"id": "bad-cell", "envelope": {"hum": "0.2", "from": "a", "tool": "t", "args": {}, "cell": 81}, "valid": false, "error_code": "bad_cell"}
+  ],
+  "lattice": [
+    {"intent": "read", "substrate": "python", "cell": 0},
+    {"intent": "quarantine", "substrate": "ui", "cell": 80},
+    {"intent": "compose", "substrate": "stream", "cell": 33},
+    {"intent": "write", "substrate": "http", "cell": 13}
+  ],
+  "validation": [
+    {"type": "integer", "value": "42", "result": 42},
+    {"type": "integer", "value": true, "error_code": "type_error"},
+    {"type": "array", "value": [1, 2], "result": [1, 2]},
+    {"type": "array", "value": "nope", "error_code": "type_error"},
+    {"type": "object", "value": {"a": 1}, "result": {"a": 1}},
+    {"type": "boolean", "value": "yes", "result": true},
+    {"type": "boolean", "value": "maybe", "error_code": "type_error"},
+    {"type": "string", "value": [1], "error_code": "type_error"}
+  ]
+}

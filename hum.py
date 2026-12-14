@@ -1,4 +1,4 @@
-"""Hum v0.1 — transmodality polylogical multilayer injection wrapper.
+"""Hum v0.2 — transmodality polylogical multilayer injection wrapper.
 
 Hum is the harness verbiage layer over original code. It does not rewrite
 the core script. It reads the pattern-assumed nature of the verbiage in the
@@ -23,14 +23,23 @@ from __future__ import annotations
 
 import ast
 import functools
+import hashlib
+import hmac
 import inspect
+import ipaddress
 import json
 import os
 import re
+import socket
 import time
+import urllib.parse
+import uuid
 from dataclasses import dataclass, field, asdict
 from typing import Any, Callable, Optional
 
+__version__ = "0.2.0"
+ENVELOPE_VERSION = "0.2"
+SUPPORTED_ENVELOPE_VERSIONS = ("0.1", "0.2")
 REGISTERS = (".san", ".kun", ".chan", ".hum")
 
 READ_VERBS = {"get", "fetch", "read", "list", "show", "find", "search",
@@ -43,11 +52,42 @@ CHANNEL_VERBS = {"listen", "watch", "receive", "subscribe", "stream",
 
 
 class HumError(Exception):
-    pass
+    """Structured error: every failure carries a stable machine-readable
+    ``code`` so callers (and other machines) can branch on it without
+    parsing prose."""
+    code = "hum_error"
+
+    def __init__(self, message="", code=None):
+        super().__init__(message)
+        if code:
+            self.code = code
+
+    def to_dict(self):
+        return {"error": str(self), "code": self.code}
 
 
 class ApprovalRequired(HumError):
-    pass
+    code = "approval_required"
+
+
+class ValidationError(HumError):
+    code = "validation_error"
+
+
+class EnvelopeError(HumError):
+    code = "envelope_error"
+
+
+class SignatureError(EnvelopeError):
+    code = "signature_error"
+
+
+class SSRFError(HumError):
+    code = "ssrf_blocked"
+
+
+class HumTimeoutError(HumError):
+    code = "timeout"
 
 
 @dataclass
@@ -308,22 +348,59 @@ def render_manifest(tools: list) -> str:
 # --------------------------------------------------------------------------
 
 def _coerce(value, type_name):
-    """Dynamic translation: coerce caller values to the declared type."""
-    if value is None or type_name == "any":
+    """Validate (and lightly coerce) a caller value against its declared
+    type. Coercion is narrow and declared: numeric strings become
+    numbers, "true"/"false" become booleans. Everything else must
+    already be the right shape — a list is not a string, a bool is not
+    an integer, an object is not an array. Unknown type names are
+    domain verbiage (e.g. ``comrads``) and pass through as ``any``."""
+    if value is None or type_name in ("any", None):
         return value
-    try:
-        if type_name == "integer":
+    def bad():
+        raise ValidationError(
+            f"expected {type_name}, got {type(value).__name__}: {value!r}",
+            code="type_error")
+    if type_name == "integer":
+        if isinstance(value, bool):
+            bad()
+        if isinstance(value, int):
+            return value
+        if isinstance(value, float) and value.is_integer():
             return int(value)
-        if type_name == "number":
+        if isinstance(value, str) and re.fullmatch(r"[+-]?\d+", value.strip()):
+            return int(value)
+        bad()
+    if type_name == "number":
+        if isinstance(value, bool):
+            bad()
+        if isinstance(value, (int, float)):
             return float(value)
-        if type_name == "boolean":
-            return value if isinstance(value, bool) else \
-                str(value).lower() in {"true", "1", "yes"}
-        if type_name == "string":
-            return str(value)
-    except (ValueError, TypeError) as e:
-        raise HumError(f"cannot coerce {value!r} to {type_name}") from e
-    return value
+        if isinstance(value, str):
+            try:
+                return float(value)
+            except ValueError:
+                bad()
+        bad()
+    if type_name == "boolean":
+        if isinstance(value, bool):
+            return value
+        if isinstance(value, str) and value.strip().lower() in (
+                "true", "1", "yes", "false", "0", "no"):
+            return value.strip().lower() in ("true", "1", "yes")
+        bad()
+    if type_name == "string":
+        if isinstance(value, str):
+            return value
+        bad()
+    if type_name == "array":
+        if isinstance(value, (list, tuple)):
+            return list(value)
+        bad()
+    if type_name == "object":
+        if isinstance(value, dict):
+            return value
+        bad()
+    return value  # domain type verbiage: pass through
 
 
 class Hum:
@@ -482,18 +559,28 @@ class Hum:
         return wrapped
 
     def _bind(self, tool: ToolDef, args, kwargs) -> dict:
-        bound = {}
         names = [p.name for p in tool.params]
-        for name, value in zip(names, args):
-            bound[name] = value
+        if len(args) > len(names):
+            raise ValidationError(
+                f"{tool.name}: expected at most {len(names)} positional "
+                f"arguments, got {len(args)}", code="too_many_args")
+        bound = dict(zip(names, args))
         for k, v in kwargs.items():
-            if k not in names and names:
-                raise HumError(f"{tool.name}: unknown argument {k!r}")
+            if k not in names:
+                raise ValidationError(
+                    f"{tool.name}: unknown argument {k!r}",
+                    code="unknown_arg")
+            if k in bound:
+                raise ValidationError(
+                    f"{tool.name}: duplicate argument {k!r}",
+                    code="duplicate_arg")
             bound[k] = v
         for p in tool.params:
             if p.name not in bound:
                 if p.required:
-                    raise HumError(f"{tool.name}: missing {p.name!r}")
+                    raise ValidationError(
+                        f"{tool.name}: missing {p.name!r}",
+                        code="missing_arg")
                 bound[p.name] = p.default
             bound[p.name] = _coerce(bound[p.name], p.type)
         return bound
@@ -625,14 +712,80 @@ class OutcomeLattice:
 
 
 # First primitive (2026-12-12): web.fetch comes first.
-def web_fetch(url: str, timeout: float = 15.0, max_bytes: int = 200_000) -> str:
-    """Fetch a web page as text. http/https only, size-capped, timed."""
+def _check_timeout(timeout):
+    if not isinstance(timeout, (int, float)) or isinstance(timeout, bool) \
+            or not 0 < timeout <= 600:
+        raise ValidationError(
+            f"timeout must be in (0, 600] seconds, got {timeout!r}",
+            code="bad_timeout")
+    return float(timeout)
+
+
+def _assert_public_url(url, allow_private=False, resolver=None):
+    """SSRF guard: http/https only, no embedded credentials, and every
+    resolved address must be public unless ``allow_private`` is set.
+    Note: DNS is checked at validation time; a hostile resolver could
+    still rebind between check and connect (TOCTOU) — see SECURITY.md."""
+    parsed = urllib.parse.urlparse(url or "")
+    if parsed.scheme not in ("http", "https"):
+        raise SSRFError(f"web.fetch: only http/https URLs, got "
+                        f"{parsed.scheme or 'none'!r}", code="bad_scheme")
+    if parsed.username or parsed.password:
+        raise SSRFError("web.fetch: URLs with embedded credentials are "
+                        "refused", code="url_credentials")
+    host = parsed.hostname
+    if not host:
+        raise SSRFError("web.fetch: URL has no host", code="bad_url")
+    if allow_private:
+        return parsed
+    resolver = resolver or socket.getaddrinfo
+    try:
+        infos = resolver(host, parsed.port or
+                         (443 if parsed.scheme == "https" else 80),
+                         proto=socket.IPPROTO_TCP)
+    except OSError as e:
+        raise SSRFError(f"web.fetch: cannot resolve {host!r}: {e}",
+                        code="dns_error") from e
+    if not infos:
+        raise SSRFError(f"web.fetch: cannot resolve {host!r}",
+                        code="dns_error")
+    for info in infos:
+        ip = ipaddress.ip_address(info[4][0])
+        if (ip.is_private or ip.is_loopback or ip.is_link_local
+                or ip.is_reserved or ip.is_multicast or ip.is_unspecified):
+            raise SSRFError(
+                f"web.fetch: {host!r} resolves to non-public address "
+                f"{ip}; pass allow_private=True to permit it",
+                code="private_address")
+    return parsed
+
+
+def web_fetch(url: str, timeout: float = 15.0, max_bytes: int = 200_000,
+              allow_private: bool = False) -> str:
+    """Fetch a web page as text. http/https only, SSRF-guarded (private,
+    loopback and link-local targets blocked by default), size-capped,
+    timed. Redirects are re-validated hop by hop."""
     import urllib.request
-    if not re.match(r"https?://", url or ""):
-        raise HumError("web.fetch: only http/https URLs")
-    req = urllib.request.Request(url, headers={"User-Agent": "hum/0.1"})
-    with urllib.request.urlopen(req, timeout=timeout) as resp:
-        return resp.read(max_bytes).decode("utf-8", "replace")
+    timeout = _check_timeout(timeout)
+    if not isinstance(max_bytes, int) or max_bytes <= 0:
+        raise ValidationError("max_bytes must be a positive integer",
+                              code="bad_max_bytes")
+    _assert_public_url(url, allow_private)
+
+    class _GuardedRedirect(urllib.request.HTTPRedirectHandler):
+        def redirect_request(self, req, fp, code, msg, headers, newurl):
+            _assert_public_url(newurl, allow_private)
+            return super().redirect_request(req, fp, code, msg,
+                                            headers, newurl)
+
+    opener = urllib.request.build_opener(_GuardedRedirect)
+    req = urllib.request.Request(
+        url, headers={"User-Agent": f"hum/{__version__}"})
+    try:
+        with opener.open(req, timeout=timeout) as resp:
+            return resp.read(max_bytes).decode("utf-8", "replace")
+    except (TimeoutError, socket.timeout) as e:
+        raise HumTimeoutError(f"web.fetch: timed out after {timeout}s") from e
 
 
 # --------------------------------------------------------------------------
@@ -1107,12 +1260,93 @@ class BaseStack:
 # machines mark what they know, neighbors adopt what dominates.
 # --------------------------------------------------------------------------
 
+def _canonical(env: dict) -> bytes:
+    body = {k: v for k, v in env.items() if k != "sig"}
+    return json.dumps(body, sort_keys=True, separators=(",", ":"),
+                      default=str).encode()
+
+
+def sign_envelope(env: dict, secret) -> dict:
+    """Return a copy signed with HMAC-SHA256 over the canonical JSON of
+    every field except ``sig`` itself."""
+    if isinstance(secret, str):
+        secret = secret.encode()
+    if not secret:
+        raise SignatureError("signing requires a non-empty secret",
+                             code="missing_secret")
+    signed = dict(env)
+    signed["sig"] = hmac.new(secret, _canonical(env),
+                             hashlib.sha256).hexdigest()
+    return signed
+
+
+def verify_envelope(env: dict, secret) -> bool:
+    if isinstance(secret, str):
+        secret = secret.encode()
+    sig = env.get("sig") if isinstance(env, dict) else None
+    if not secret or not isinstance(sig, str):
+        return False
+    expect = hmac.new(secret, _canonical(env), hashlib.sha256).hexdigest()
+    return hmac.compare_digest(sig, expect)
+
+
+def validate_envelope(env, secret=None, require_signature=False) -> dict:
+    """Validate a Machine envelope. v0.1 envelopes remain acceptable;
+    v0.2 adds ts/nonce and optional HMAC signature."""
+    if not isinstance(env, dict):
+        raise EnvelopeError("envelope must be a JSON object",
+                            code="bad_envelope")
+    if env.get("hum") not in SUPPORTED_ENVELOPE_VERSIONS:
+        raise EnvelopeError(
+            f"unknown hum envelope version: {env.get('hum')!r}",
+            code="bad_version")
+    for field_name in ("from", "tool"):
+        if not isinstance(env.get(field_name), str) or not env[field_name]:
+            raise EnvelopeError(f"envelope field {field_name!r} must be "
+                                "a non-empty string", code="bad_field")
+    if not isinstance(env.get("args", {}), dict):
+        raise EnvelopeError("envelope args must be an object",
+                            code="bad_args")
+    if env.get("register", ".kun") not in REGISTERS:
+        raise EnvelopeError(f"unknown register: {env.get('register')!r}",
+                            code="bad_register")
+    base = env.get("base", 9)
+    if not isinstance(base, int) or isinstance(base, bool) \
+            or not 2 <= base <= 36:
+        raise EnvelopeError(f"envelope base out of range: {base!r}",
+                            code="bad_base")
+    cell = env.get("cell")
+    if cell is not None and (not isinstance(cell, int)
+                             or isinstance(cell, bool)
+                             or not 0 <= cell < 81):
+        raise EnvelopeError(f"envelope cell out of range: {cell!r}",
+                            code="bad_cell")
+    if "identity" in env and not isinstance(env["identity"], int):
+        raise EnvelopeError("envelope identity must be an integer",
+                            code="bad_identity")
+    if "ts" in env and not isinstance(env["ts"], (int, float)):
+        raise EnvelopeError("envelope ts must be a number", code="bad_ts")
+    if require_signature or secret is not None:
+        if not verify_envelope(env, secret):
+            raise SignatureError("envelope signature missing or invalid")
+    return env
+
+
 class Machine:
-    def __init__(self, name: str, base: int = 9,
-                 approver=None):
+    def __init__(self, name: str, base: int = 9, approver=None,
+                 secret=None, require_signature: bool = False):
+        if not isinstance(name, str) or not name:
+            raise ValidationError("machine name must be a non-empty string",
+                                  code="bad_name")
+        if not isinstance(base, int) or not 2 <= base <= 36:
+            raise ValidationError(f"base out of range: {base!r}",
+                                  code="bad_base")
         self.name = name
         self.base = base
-        self.hum = Hum(approver=approver or (lambda t, a: True))
+        self.secret = secret
+        self.require_signature = require_signature
+        # Fail closed: no approver means write tools are refused.
+        self.hum = Hum(approver=approver)
         self.identity = ExternalIdentity()
         self.peers: dict = {}
         self.field = PheromoneField()
@@ -1126,10 +1360,12 @@ class Machine:
         """Mutual discovery + negotiation: registers, bases, tools."""
         mine = {"machine": self.name, "base": self.base,
                 "tools": sorted(self.hum.tools),
-                "identity": self.identity._held}
+                "identity": self.identity._held,
+                "hum": ENVELOPE_VERSION}
         theirs = {"machine": other.name, "base": other.base,
                   "tools": sorted(other.hum.tools),
-                  "identity": other.identity._held}
+                  "identity": other.identity._held,
+                  "hum": ENVELOPE_VERSION}
         self.peers[other.name] = theirs
         other.peers[self.name] = mine
         return {"self": mine, "peer": theirs,
@@ -1137,24 +1373,36 @@ class Machine:
 
     def envelope(self, tool: str, args: dict,
                  register: str = ".kun") -> dict:
-        return {"hum": "0.1", "from": self.name, "tool": tool,
-                "args": args, "register": register, "base": self.base,
-                "cell": lattice_cell("compose", "stream"),
-                "identity": self.identity._held}
+        env = {"hum": ENVELOPE_VERSION, "from": self.name, "tool": tool,
+               "args": args, "register": register, "base": self.base,
+               "cell": lattice_cell("compose", "stream"),
+               "identity": self.identity._held,
+               "ts": time.time(), "nonce": uuid.uuid4().hex}
+        validate_envelope(env)
+        return sign_envelope(env, self.secret) if self.secret else env
+
+    def _reply(self, **fields) -> dict:
+        env = {"hum": ENVELOPE_VERSION, "from": self.name,
+               "base": self.base, "identity": self.identity._held,
+               "ts": time.time(), "nonce": uuid.uuid4().hex, **fields}
+        return sign_envelope(env, self.secret) if self.secret else env
 
     def receive(self, env: dict):
         """Verify, translate, run under own harness, reply in kind."""
-        if env.get("hum") != "0.1":
-            raise HumError("unknown hum envelope version")
+        validate_envelope(
+            env, secret=self.secret if (self.secret
+                                        or self.require_signature) else None,
+            require_signature=self.require_signature)
         tool = env["tool"]
         if tool not in self.hum.tools:
-            return {"hum": "0.1", "from": self.name,
-                    "error": f"no such tool: {tool}"}
-        result = self.hum.wrap(tool)(**env["args"])
+            return self._reply(tool=tool, error=f"no such tool: {tool}",
+                               code="unknown_tool")
+        try:
+            result = self.hum.wrap(tool)(**env.get("args", {}))
+        except HumError as e:
+            return self._reply(tool=tool, **e.to_dict())
         self.field.deposit(env["from"], 0, 0, 0, 1.0)
-        return {"hum": "0.1", "from": self.name, "tool": tool,
-                "result": result, "base": self.base,
-                "identity": self.identity._held}
+        return self._reply(tool=tool, result=result)
 
     def call_peer(self, other: "Machine", tool: str, args: dict,
                   register: str = ".kun") -> dict:
@@ -1204,21 +1452,31 @@ def serve_machine(machine: "Machine", host: str = "127.0.0.1",
                 self._send({"machine": machine.name, "base": machine.base,
                             "tools": sorted(machine.hum.tools),
                             "identity": machine.identity._held,
-                            "hum": "0.1"})
+                            "hum": ENVELOPE_VERSION,
+                            "version": __version__})
             else:
                 self._send({"error": "not found"}, 404)
 
         def do_POST(self):
             if self.path != "/hum":
                 return self._send({"error": "not found"}, 404)
-            length = min(int(self.headers.get("Content-Length", 0)),
-                         1_000_000)
+            try:
+                length = int(self.headers.get("Content-Length", 0))
+            except ValueError:
+                return self._send({"error": "bad Content-Length",
+                                   "code": "bad_request"}, 400)
+            if length < 0 or length > 1_000_000:
+                return self._send({"error": "envelope too large",
+                                   "code": "too_large"}, 413)
             try:
                 env = _json.loads(self.rfile.read(length) or b"{}")
                 self._send(machine.receive(env))
-            except Exception as e:  # fail closed, tell the truth
-                self._send({"hum": "0.1", "from": machine.name,
-                            "error": str(e)}, 400)
+            except HumError as e:  # fail closed, tell the truth
+                self._send({"hum": ENVELOPE_VERSION, "from": machine.name,
+                            **e.to_dict()}, 400)
+            except Exception as e:
+                self._send({"hum": ENVELOPE_VERSION, "from": machine.name,
+                            "error": str(e), "code": "internal_error"}, 400)
 
     server = ThreadingHTTPServer((host, port), Handler)
     import threading
@@ -1231,12 +1489,13 @@ def call_remote(machine: "Machine", url: str, tool: str, args: dict,
     """Call a peer machine over HTTP with a Hum envelope."""
     import json as _json
     import urllib.request
+    timeout = _check_timeout(timeout)
     env = machine.envelope(tool, args, register)
     req = urllib.request.Request(
         url.rstrip("/") + "/hum",
         data=_json.dumps(env).encode(),
         headers={"Content-Type": "application/json",
-                 "User-Agent": "hum/0.1"})
+                 "User-Agent": f"hum/{__version__}"})
     with urllib.request.urlopen(req, timeout=timeout) as resp:
         return _json.loads(resp.read(1_000_000))
 
@@ -1244,6 +1503,7 @@ def call_remote(machine: "Machine", url: str, tool: str, args: dict,
 def remote_handshake(url: str, timeout: float = 15.0) -> dict:
     import json as _json
     import urllib.request
+    timeout = _check_timeout(timeout)
     with urllib.request.urlopen(url.rstrip("/") + "/hum/handshake",
                                 timeout=timeout) as resp:
         return _json.loads(resp.read(1_000_000))
@@ -1294,3 +1554,188 @@ class WhiteEncyclopedia:
                 return False
             prev = e["hash"]
         return True
+
+
+# --------------------------------------------------------------------------
+# v0.2: inspection + command-line interface
+# --------------------------------------------------------------------------
+
+def inspect_python(source: str) -> list:
+    """Emerge ToolDefs from Python source by AST only — the inspected
+    code is never imported or executed."""
+    try:
+        tree = ast.parse(source)
+    except SyntaxError as e:
+        raise ValidationError(f"unparseable Python: {e}",
+                              code="parse_error") from e
+    rhythm = analyze_rhythm(source)
+    tools = []
+    for node in tree.body:
+        if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            continue
+        params = []
+        args = node.args
+        positional = list(args.posonlyargs) + list(args.args)
+        defaults = [None] * (len(positional) - len(args.defaults)) \
+            + list(args.defaults)
+        for arg, default in zip(positional, defaults):
+            ann = ast.unparse(arg.annotation) if arg.annotation else "any"
+            params.append(Param(
+                name=arg.arg,
+                type={"str": "string", "int": "integer", "float": "number",
+                      "bool": "boolean", "list": "array",
+                      "dict": "object"}.get(ann, ann),
+                required=default is None,
+                default=None if default is None else
+                (default.value if isinstance(default, ast.Constant)
+                 else ast.unparse(default))))
+        for arg, default in zip(args.kwonlyargs, args.kw_defaults):
+            ann = ast.unparse(arg.annotation) if arg.annotation else "any"
+            params.append(Param(name=arg.arg, type=ann,
+                                required=default is None))
+        doc = (ast.get_docstring(node) or "").split("\n")[0]
+        effect = infer_effect(node.name, doc)
+        tool = ToolDef(name=node.name, language="python", effect=effect,
+                       params=params, doc=doc, rhythm=rhythm,
+                       register=infer_register(effect, rhythm))
+        tool.layers = suggest_layers(tool)
+        tools.append(tool)
+    return tools
+
+
+def _read_input(path):
+    import sys
+    if path in (None, "-"):
+        return sys.stdin.read()
+    with open(path, encoding="utf-8") as f:
+        return f.read()
+
+
+def main(argv=None) -> int:
+    """hum CLI: manifest / inspect / serve / handshake / call / version."""
+    import argparse
+    import sys
+    parser = argparse.ArgumentParser(
+        prog="hum", description=".hum — synthetic-first machine language "
+        "(pronounced hume). Manifests are data, never code.")
+    parser.add_argument("--version", action="version",
+                        version=f"hum {__version__}")
+    sub = parser.add_subparsers(dest="command")
+
+    p_man = sub.add_parser("manifest", help="parse a .hum manifest, "
+                           "verify round-trip, print it back")
+    p_man.add_argument("file", nargs="?", default="-",
+                       help="manifest file (default: stdin)")
+    p_man.add_argument("--json", action="store_true",
+                       help="print tool definitions as JSON")
+    p_man.add_argument("--check", action="store_true",
+                       help="only verify parse/render round-trip")
+
+    p_ins = sub.add_parser("inspect", help="emerge tool definitions "
+                           "from a Python file (AST only, never runs it)")
+    p_ins.add_argument("file")
+    p_ins.add_argument("--json", action="store_true")
+
+    p_srv = sub.add_parser("serve", help="serve a machine over HTTP")
+    p_srv.add_argument("--name", default="machine")
+    p_srv.add_argument("--host", default="127.0.0.1")
+    p_srv.add_argument("--port", type=int, default=8909)
+    p_srv.add_argument("--base", type=int, default=9)
+    p_srv.add_argument("--secret-env", default=None,
+                       help="env var holding the HMAC secret; envelopes "
+                       "must then be signed")
+
+    p_hs = sub.add_parser("handshake", help="handshake a remote machine")
+    p_hs.add_argument("url")
+    p_hs.add_argument("--timeout", type=float, default=15.0)
+
+    p_call = sub.add_parser("call", help="call a tool on a remote machine")
+    p_call.add_argument("url")
+    p_call.add_argument("tool")
+    p_call.add_argument("--args", default="{}",
+                        help="JSON object of arguments")
+    p_call.add_argument("--name", default="cli")
+    p_call.add_argument("--register", default=".kun", choices=REGISTERS)
+    p_call.add_argument("--secret-env", default=None)
+    p_call.add_argument("--timeout", type=float, default=15.0)
+
+    sub.add_parser("version", help="print version")
+    args = parser.parse_args(argv)
+
+    try:
+        if args.command in (None, "version"):
+            print(f"hum {__version__} (envelope {ENVELOPE_VERSION})")
+            return 0
+        if args.command == "manifest":
+            tools = parse_manifest(_read_input(args.file))
+            rendered = render_manifest(tools)
+            again = parse_manifest(rendered)
+            if [t.name for t in again] != [t.name for t in tools]:
+                raise HumError("manifest round-trip failed",
+                               code="round_trip_failed")
+            if args.check:
+                print(f"ok: {len(tools)} tools, round-trip verified")
+            elif args.json:
+                print(json.dumps([t.to_dict() for t in tools], indent=2))
+            else:
+                print(rendered, end="")
+            return 0
+        if args.command == "inspect":
+            tools = inspect_python(_read_input(args.file))
+            if args.json:
+                print(json.dumps([t.to_dict() for t in tools], indent=2))
+            else:
+                print(render_manifest(tools), end="")
+            return 0
+        if args.command == "serve":
+            secret = os.environ.get(args.secret_env) \
+                if args.secret_env else None
+            if args.secret_env and not secret:
+                raise ValidationError(
+                    f"env var {args.secret_env} is not set",
+                    code="missing_secret")
+            machine = Machine(args.name, base=args.base, secret=secret,
+                              require_signature=bool(secret))
+            machine.register_tool(web_fetch)
+            server, port = serve_machine(machine, host=args.host,
+                                         port=args.port)
+            print(f"hum machine {args.name} listening on "
+                  f"{args.host}:{port}", flush=True)
+            try:
+                server.serve_forever()
+            except KeyboardInterrupt:
+                pass
+            return 0
+        if args.command == "handshake":
+            print(json.dumps(remote_handshake(args.url, args.timeout),
+                             indent=2))
+            return 0
+        if args.command == "call":
+            try:
+                call_args = json.loads(args.args)
+            except json.JSONDecodeError as e:
+                raise ValidationError(f"--args is not valid JSON: {e}",
+                                      code="bad_args") from e
+            if not isinstance(call_args, dict):
+                raise ValidationError("--args must be a JSON object",
+                                      code="bad_args")
+            secret = os.environ.get(args.secret_env) \
+                if args.secret_env else None
+            machine = Machine(args.name, secret=secret)
+            reply = call_remote(machine, args.url, args.tool, call_args,
+                                register=args.register,
+                                timeout=args.timeout)
+            print(json.dumps(reply, indent=2, default=str))
+            return 1 if "error" in reply else 0
+    except HumError as e:
+        print(json.dumps(e.to_dict()), file=sys.stderr)
+        return 1
+    except OSError as e:
+        print(json.dumps({"error": str(e), "code": "io_error"}),
+              file=sys.stderr)
+        return 1
+    return 2
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

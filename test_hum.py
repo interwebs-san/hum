@@ -278,15 +278,15 @@ class TestDynamicBase(unittest.TestCase):
 
 class TestMachineToMachine(unittest.TestCase):
     def test_conversation_across_bases(self):
-        a = Machine("fedora", base=9)
-        b = Machine("mac", base=16)
+        a = Machine("machine-a", base=9)
+        b = Machine("machine-b", base=16)
         b.register_tool(fetch_signal)
         hs = a.handshake(b)
         self.assertEqual(hs["shared_base"], 9)
         reply = a.call_peer(b, "fetch_signal",
                             {"channel": "ante", "limit": 2})
         self.assertEqual(reply["result"], ["ante", "ante"])
-        self.assertEqual(reply["from"], "mac")
+        self.assertEqual(reply["from"], "machine-b")
 
     def test_unknown_tool_and_gossip(self):
         a, b = Machine("a"), Machine("b")
@@ -299,14 +299,14 @@ class TestMachineToMachine(unittest.TestCase):
 
 class TestHttpTransport(unittest.TestCase):
     def test_two_machines_over_http(self):
-        mac = Machine("mac", base=16)
-        mac.register_tool(fetch_signal)
-        server, port = serve_machine(mac)
+        machine_b = Machine("machine-b", base=16)
+        machine_b.register_tool(fetch_signal)
+        server, port = serve_machine(machine_b)
         try:
-            fedora = Machine("fedora", base=9)
+            machine_a = Machine("machine-a", base=9)
             hs = remote_handshake(f"http://127.0.0.1:{port}")
-            self.assertEqual(hs["machine"], "mac")
-            reply = call_remote(fedora, f"http://127.0.0.1:{port}",
+            self.assertEqual(hs["machine"], "machine-b")
+            reply = call_remote(machine_a, f"http://127.0.0.1:{port}",
                                 "fetch_signal",
                                 {"channel": "ante", "limit": 2})
             self.assertEqual(reply["result"], ["ante", "ante"])

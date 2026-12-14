@@ -4,13 +4,19 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "og-hum"
-version = "0.1.0"
+version = "0.2.0"
 description = "Hum: synthetic-first harness language for machine-to-machine conversation"
 readme = "README.md"
 requires-python = ">=3.9"
 license = { text = "MIT" }
 authors = [{ name = "Zachary Scott Nelson (O.G. Interwebs)" }]
 keywords = ["hum", "ante", "machine-to-machine", "harness", "swarm", "stigmergy"]
+
+[project.scripts]
+hum = "hum:main"
+
+[project.urls]
+Homepage = "https://oginterwebs.com"
 
 [tool.setuptools]
 py-modules = ["hum"]
